@@ -9,7 +9,7 @@ files are served as they are, and `api/` holds the serverless functions.
 | `404.html`, `404.css` | The shared not-found page. |
 | `sw.js` | Service worker: the offline shell, and the update bar's waiting worker. |
 | `manifest.json` | PWA manifest. |
-| `css/theme.css` | The uwuapps theme, verbatim from `uwuapps-theme.md`, time-based mode included. |
+| `css/theme.css` | The uwuapps theme, verbatim from `docs/uwuapps-theme.md`, time-based mode included. |
 | `css/style.css` | Layout, the hands, the picks and the replay. |
 | `js/` | ES modules, below. |
 | `api/` | The leaderboard API, below. |
@@ -26,7 +26,7 @@ browser and the server always agree on a game.
 | `rules.js` | Who wins a round, when a best-of is over, and rounds as digits. |
 | `game.js` | The game screen: setup, play, undo, result, submit, sharing, saving. |
 | `replay.js` | The instant replay. |
-| `net.js` | Pairing over PeerJS, STUN only, from `STUN-p2p-spec.md`. |
+| `net.js` | Pairing over PeerJS, from `docs/STUN-p2p-spec.md`, with the TURN fallback from `docs/CFTURN-p2p-spec.md`. |
 | `multiplayer.js` | Network games on top of `net.js`: hosting, joining, sealed picks. |
 | `qr.js` | QR encoder for the join link, from uwuPromptr, so it works offline. |
 | `api.js`, `leaderboard.js`, `settings.js` | The API client, and the leaderboard and settings windows, after MRT Station Guesser's. |
@@ -35,7 +35,7 @@ browser and the server always agree on a game.
 ## The game
 
 **Modes.** Against the computer: you pick first, then the computer picks at
-random. Or two devices on one network, one hosting with a six character
+random. Or two devices, best on one network, one hosting with a six character
 code, a link or a QR code, and the other joining. The host picks the rules.
 
 **Best of.** 1, 3, 5, or any odd number from 1 to 99: first to more than
@@ -106,9 +106,16 @@ results and a page that knows the computer's pick.
 
 ## Network games
 
-Per `STUN-p2p-spec.md`: STUN only, no TURN relay. **Both devices have to be
-on the same network**: the same wifi, or one sharing a hotspot with the
-other. PeerJS loads from cdnjs only when somebody hosts or joins, and is
+Per `docs/STUN-p2p-spec.md` and `docs/CFTURN-p2p-spec.md`. A guest tries the
+direct STUN path first, for 15 seconds. If that cannot open, it asks
+`/api/turn` for short-lived Cloudflare TURN credentials and tries once more,
+for 20 seconds, with the relay in its ICE list; the page says "Trying another
+route..." meanwhile, and the bar says "via relay" once connected. A code that
+needed the relay is remembered for the tab, so a reconnect goes straight to
+it. If the credentials cannot be had, the guest gets the same "Could not
+reach the other device" message as a STUN-only build. The same wifi, or one
+device sharing a hotspot with the other, is still the surest route. The host
+stays STUN only. No TURN URL or credential is in the built files. PeerJS loads from cdnjs only when somebody hosts or joins, and is
 never cached. The host holds the game and sends it in full 20 times a
 second; the guest sends its sealed picks, their openings and undo requests.
 A guest that reloads mid-round keeps its sealed pick in this browser, so the
@@ -133,11 +140,18 @@ every change to anything in this directory.
 | `POST /api/game/submit` | `game_id, client_key, name, side, rounds?` | `name, score, outcome, total, games, won, rank` |
 | `POST /api/leaderboard/name` | `name` | `name`, cleaned, or a `400` saying why not |
 | `GET /api/leaderboard` | | `entries`, cached 30 s |
+| `POST /api/turn` | `{}` | `iceServers, ttl`: Cloudflare TURN credentials for four hours |
 
 `mode` is `computer` or `network`. `side` is 0 for the player or host and 1
 for the guest. `rounds` is the round digits, and only a network game sends
 it. Errors are `{ error, message? }` with a matching status. Start is limited
 to 60 an address per 10 minutes, throws to 600, and submit to 30.
+
+`/api/turn` answers only pages on this site (and any origin in
+`TURN_ALLOWED_ORIGINS`), and 403 to anything else. It answers 503 when
+`TURN_DISABLED` is set or a Cloudflare variable is missing, and 502 when
+Cloudflare fails. Its rate limit is a Vercel Firewall rule, 30 requests per
+60 seconds per address, set in the dashboard (see the root README).
 
 ## Environment variables (Vercel)
 
@@ -148,3 +162,7 @@ deployments, since anything in this directory would otherwise be served.
 | --- | --- |
 | `SUPABASE_URL` | The shared uwuapps project. |
 | `SUPABASE_SERVICE_KEY` | Service role key. Server side only, never sent to a browser. |
+| `CF_TURN_KEY_ID` | Cloudflare TURN key ID, for `/api/turn`. |
+| `CF_TURN_API_TOKEN` | That key's API token. Server side only, never sent to a browser. |
+| `TURN_ALLOWED_ORIGINS` | Optional. Extra origins allowed to call `/api/turn`, comma separated. |
+| `TURN_DISABLED` | Optional. Any value switches the relay off after a redeploy. |

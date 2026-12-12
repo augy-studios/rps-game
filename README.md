@@ -1,7 +1,7 @@
 # Rock Paper Scissors
 
-Rock paper scissors against the computer, or between two devices on the same
-network. Pick best of 1, 3, 5 or any odd number up to 99. Every game ends
+Rock paper scissors against the computer, or between two devices, best on
+the same network. Pick best of 1, 3, 5 or any odd number up to 99. Every game ends
 with an instant replay that can be shared as a link, and can go on a
 leaderboard of rounds won.
 
@@ -13,7 +13,7 @@ Live at <https://rps.uwuapps.org>. A PWA: once opened, it plays offline.
 | --- | --- |
 | `main-site/`, the PWA and its leaderboard API (`main-site/api/`) | Vercel, root directory `main-site` |
 | Database, `rpsgame_*` tables | The shared uwuapps Supabase project |
-| Network games | Browser to browser over WebRTC. PeerJS's public broker introduces the two devices; nothing of ours is in between |
+| Network games | Browser to browser over WebRTC. PeerJS's public broker introduces the two devices. When they cannot reach each other directly, the guest retries through a Cloudflare TURN relay, with credentials from `main-site/api/turn.js` |
 
 There is nothing on the VPS.
 
@@ -21,14 +21,15 @@ There is nothing on the VPS.
 
 ```text
 README.md
+docs/            the specs this is built to
 migrations/      SQL to run in the Supabase SQL editor, in number order
 scripts/         pre-deploy checks and the rules tests
 main-site/       the site Vercel deploys, including api/
 ```
 
-The `uwuapps-*.md`, `update-bar-spec.md` and `STUN-p2p-spec.md` files at the
-root are the specs this is built to. `main-site/README.md` covers the app
-itself.
+`docs/` holds the specs this is built to: `uwuapps-*.md`, `update-bar-spec.md`,
+`STUN-p2p-spec.md`, and `CFTURN-p2p-spec.md`, which adds the TURN relay on top
+of the STUN one. `main-site/README.md` covers the app itself.
 
 ## First setup
 
@@ -36,12 +37,45 @@ itself.
    editor of the shared uwuapps project. Each is safe to run again. Never
    edit one that has been run; a change is a new numbered file.
 2. On the Vercel project (root directory `main-site`), set the variables in
-   `main-site/.env.example`: `SUPABASE_URL` and `SUPABASE_SERVICE_KEY`.
-3. Add the domain `rps.uwuapps.org` to the Vercel project.
-4. Deploy.
+   `main-site/.env.example`: `SUPABASE_URL`, `SUPABASE_SERVICE_KEY`,
+   `CF_TURN_KEY_ID` and `CF_TURN_API_TOKEN`. The two Cloudflare ones are
+   best set once as team-level shared variables and linked to the project.
+3. In the Vercel project, **Firewall > Configure > New rule**: if Request
+   Path equals `/api/turn`, then Rate Limit, keyed by IP, 30 requests per 60
+   seconds, action Deny (429). This is what keeps the relay's cost down.
+4. Add the domain `rps.uwuapps.org` to the Vercel project.
+5. Deploy.
 
-Without the variables the site still works in full; the API answers
-`not_configured` and every game says it is not scored.
+Without the Supabase variables the site still works in full; the API
+answers `not_configured` and every game says it is not scored. Without the
+Cloudflare ones, `/api/turn` answers 503 and network games are STUN only:
+the two devices then have to be able to reach each other directly.
+
+## The TURN relay: cost and emergency stop
+
+Cloudflare bills data it sends to clients past 1,000 GB a month, at $0.05 a
+GB. Only guests whose direct path failed use the relay, at about 80 MB per
+relayed guest-hour. Watch usage in the Realtime section of the Cloudflare
+dashboard. To switch the relay off, fastest first:
+
+1. Delete or regenerate the TURN key under **Realtime > TURN Server** in
+   Cloudflare. Immediate. To turn it back on, make a new key, update
+   `CF_TURN_KEY_ID` and `CF_TURN_API_TOKEN` in Vercel and redeploy.
+2. Set `TURN_DISABLED` to any value in Vercel and redeploy. Keeps the key.
+   Remove it and redeploy to turn the relay back on.
+
+Credentials already handed out last up to four hours unless the key is
+deleted. Details in `docs/CFTURN-p2p-spec.md`.
+
+## Privacy
+
+Network games are introduced by PeerJS's public broker, which sees both
+devices' IP addresses and the six character code. When a guest goes through
+the relay, Cloudflare carries the game's traffic and sees both devices' IP
+addresses, never its content: the channel is DTLS encrypted end to end. A
+relayed guest's IP address is hidden from the host, and the host's from the
+guest. A direct connection shows each device's public IP address to the
+other, as with any WebRTC connection.
 
 ## Before every deploy
 

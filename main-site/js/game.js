@@ -78,7 +78,7 @@ function saveSetup() {
 
 const MODE_NOTES = {
   computer: "You pick first, then the computer picks at random.",
-  network: "Play someone on the same wifi, or sharing a hotspot. The host picks the rules.",
+  network: "Play someone on another device, best on the same wifi or a hotspot. The host picks the rules.",
 };
 
 const SCORING_NOTES = {

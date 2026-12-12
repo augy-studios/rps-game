@@ -7,7 +7,7 @@ the repo alone.
 
 ---
 
-Read `uwuapps-theme.md` at the repo root and apply it. It is the source of
+Read `uwuapps-theme.md` in `docs/` and apply it. It is the source of
 truth for every file this task touches. Use the repo root `index.html`'s
 `<head>` tag as the template for every other HTML file in the repo, so any
 `<meta>` or script ordering you add stays consistent across pages.

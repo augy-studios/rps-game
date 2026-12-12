@@ -1,4 +1,4 @@
-// Update prompt bar, per update-bar-spec.md.
+// Update prompt bar, per docs/update-bar-spec.md.
 //
 // A new worker never activates on its own. It downloads, installs, and
 // waits. The only thing that promotes it is a person pressing Reload.

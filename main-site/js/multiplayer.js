@@ -1,7 +1,12 @@
 // Network games: one device hosts and the other joins with a six character
-// code, over net.js. The host is authoritative, per STUN-p2p-spec.md: the
+// code, over net.js. The host is authoritative, per docs/STUN-p2p-spec.md: the
 // guest says what it wants, the host applies it and sends the whole game
 // back, 20 times a second and on every change.
+//
+// Joining tries the direct STUN path first. If that reports unreachable, the
+// guest tries once more through a Cloudflare TURN relay, per
+// docs/CFTURN-p2p-spec.md. A code that needed the relay is remembered for
+// the tab, so a reconnect goes straight to it.
 //
 // Picks are sealed, so neither device learns the other's before both have
 // picked, and neither can change its own after seeing the other's. Each side
@@ -23,7 +28,17 @@
 // guest's is in, and `proof`, the host's pick opened with its salt once both
 // hashes are in.
 
-import { Host, Guest, generateCode, isValidCode, normaliseCode, CODE_LENGTH, PROTOCOL_VERSION } from "./net.js";
+import {
+  Host,
+  Guest,
+  generateCode,
+  isValidCode,
+  normaliseCode,
+  CODE_LENGTH,
+  PROTOCOL_VERSION,
+  getRelayIceServers,
+  RELAY_TIMEOUT_MS,
+} from "./net.js";
 import * as game from "./game.js";
 import { validPick, validBestOf, roundsFromText, tally, packRound, unpackRound, MAX_ROUNDS } from "./rules.js";
 import { qrToSvg } from "./qr.js";
@@ -33,6 +48,10 @@ const HOST_CODE_KEY = "rpsgame.hostCode";
 const LAST_CODE_KEY = "rpsgame.lastCode";
 // The guest's sealed pick, so a reload mid-round can still open it.
 const GUEST_PICK_KEY = "rpsgame.guestPick";
+// sessionStorage: the code that last needed the relay, in this tab.
+const RELAY_KEY = "rpsgame.relayCode";
+// Warm the relay credentials while a slow direct attempt is still running.
+const PREFETCH_AFTER_MS = 5000;
 const SNAPSHOT_MS = 50;
 const TICK_MS = 250;
 const PING_MS = 1000;
@@ -61,6 +80,14 @@ let lastHeard = 0;
 let lastState = 0;
 let reconnects = 0;
 let wakeLock = null;
+
+// Guest: which route this attempt takes, and relay credentials fetched
+// early while the direct attempt was still trying.
+let mode = "direct"; // "direct" | "relay"
+let attemptNo = 0;
+let fetchingRelay = false;
+let prefetch = null;
+let prefetchTimer = null;
 
 // Host: this round's two seals. mine is { pick, salt, hash }, theirs the
 // guest's hash. proof is the host's pick opened, kept until the next one.
@@ -363,7 +390,7 @@ function onHostMessage(message, from) {
 
 /* ---- joining ---- */
 
-export async function join(input) {
+export async function join(input, { forceRelay = false } = {}) {
   const c = normaliseCode(input);
   if (!isValidCode(c)) {
     setNetStatus(`A code is ${CODE_LENGTH} characters.`, true);
@@ -396,6 +423,57 @@ export async function join(input) {
   $("netRetryBtn").classList.add("hidden");
   setNetStatus(navigator.onLine === false ? "Network games need a connection to pair." : `Connecting to ${c}.`);
 
+  // Skip the direct attempt if this code needed the relay last time.
+  const relayFirst = forceRelay || readRelayCode() === c;
+  await attempt(relayFirst ? "relay" : "direct");
+}
+
+function readRelayCode() {
+  try {
+    return sessionStorage.getItem(RELAY_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function rememberRelay(used) {
+  try {
+    if (used) sessionStorage.setItem(RELAY_KEY, code);
+    else sessionStorage.removeItem(RELAY_KEY);
+  } catch {
+    // Storage blocked: a reconnect just tries the direct path first.
+  }
+}
+
+// One connection attempt to `code`, direct (STUN only) or through the relay.
+async function attempt(nextMode) {
+  const n = ++attemptNo;
+  const c = code;
+  mode = nextMode;
+  clearTimeout(prefetchTimer);
+  const old = guest;
+  guest = null;
+  old?.close();
+
+  let iceServers; // undefined means STUN only
+  if (mode === "relay") {
+    if (!game.current() || game.current().mode !== "network") setNetStatus("Trying another route...");
+    fetchingRelay = true;
+    renderBar();
+    try {
+      iceServers = await (prefetch || getRelayIceServers());
+    } finally {
+      if (n === attemptNo) fetchingRelay = false;
+    }
+    prefetch = null;
+    if (n !== attemptNo || role !== "guest" || code !== c) return;
+    if (!iceServers) {
+      // Relay unavailable: report it as the STUN-only build does.
+      onGuestStatus({ status: "unreachable" });
+      return;
+    }
+  }
+
   const mine = new Guest();
   guest = mine;
   mine.addEventListener("status", ({ detail }) => {
@@ -406,7 +484,10 @@ export async function join(input) {
   });
 
   try {
-    await mine.connect(c);
+    await mine.connect(c, undefined, {
+      iceServers,
+      timeoutMs: mode === "relay" ? RELAY_TIMEOUT_MS : undefined,
+    });
     store.set(LAST_CODE_KEY, c);
   } catch {
     if (guest !== mine) return;
@@ -417,14 +498,31 @@ export async function join(input) {
 }
 
 const UNREACHABLE =
-  "Could not reach the other device. Both have to be on the same network: join the same wifi, or turn on a hotspot on one and join it from the other. Check the code is still the one on screen.";
+  "Could not reach the other device. Try joining the same wifi, or turn on a hotspot on one and join it from the other. Check the code is still the one on screen.";
 
 function onGuestStatus({ status, message }) {
   const inGame = game.current()?.mode === "network";
+
+  if (status === "connecting" && mode === "direct") {
+    clearTimeout(prefetchTimer);
+    prefetchTimer = setTimeout(() => {
+      if (role === "guest" && mode === "direct" && guest?.status === "connecting") prefetch = getRelayIceServers();
+    }, PREFETCH_AFTER_MS);
+  }
+
+  // The direct path could not open: one retry through the relay, never
+  // more. Swallowed here, so the person never sees unreachable in between.
+  if (status === "unreachable" && mode === "direct" && role === "guest") {
+    attempt("relay");
+    return;
+  }
+
   if (status === "connected") {
+    clearTimeout(prefetchTimer);
+    rememberRelay(mode === "relay");
     reconnects = 0;
     acquireWakeLock();
-    if (!inGame) setNetStatus("Connected. Waiting for the host's game.");
+    if (!inGame) setNetStatus(mode === "relay" ? "Connected via relay. Waiting for the host's game." : "Connected. Waiting for the host's game.");
   } else if (status === "dropped") {
     // Probably coming back: try again quietly a few times.
     if (reconnects < 3) {
@@ -596,16 +694,21 @@ function leaveGuest() {
   setGuestPick(null);
   cheated = false;
   store.remove(LAST_CODE_KEY);
+  rememberRelay(false);
   releaseWakeLock();
 }
 
 /* ---- both ---- */
 
 function closeAll() {
+  attemptNo++;
+  fetchingRelay = false;
+  clearTimeout(prefetchTimer);
   host?.close();
   host = null;
-  guest?.close();
+  const old = guest;
   guest = null;
+  old?.close();
   hr = { game: 0, round: 0, mine: null, theirs: null };
   proof = null;
   gp = null;
@@ -642,10 +745,12 @@ function renderBar(problem) {
       text = "The host's pick did not match its seal.";
     } else if (guest?.status === "connected" && fresh) {
       tone = "ok";
-      text = "Connected to the host";
+      text = mode === "relay" ? "Connected to the host, via relay" : "Connected to the host";
     } else if (guest?.status === "connected") {
       tone = "warn";
       text = "The connection looks stale.";
+    } else if (mode === "relay" && (guest ? guest.status === "connecting" : fetchingRelay)) {
+      text = "Trying another route...";
     } else if (guest?.status === "connecting" || guest?.status === "dropped") {
       text = "Reconnecting.";
     } else {

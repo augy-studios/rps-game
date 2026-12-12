@@ -7,12 +7,13 @@
 // What happens to each request:
 //
 //   navigation              the shell this worker owns, network if absent
-//   /api/                   not intercepted: the leaderboard needs the network
+//   /api/                   not intercepted: the leaderboard and the TURN
+//                           credentials (/api/turn, POST) need the network
 //   same origin assets      cache first
 //   Google Fonts            cache first, in a cache that outlives versions
 //   other cross origin      not intercepted (analytics, ads, and PeerJS and
-//                           its broker, which STUN-p2p-spec.md says to leave
-//                           to the network)
+//                           its broker, which docs/STUN-p2p-spec.md says
+//                           to leave to the network)
 //   anything but GET        not intercepted
 //
 // Rules that are easy to break here:
@@ -31,9 +32,10 @@
 //    worker can fill its new cache from the HTTP cache's old files.
 //
 // 4. Nothing under /api/ is ever cached. A cached leaderboard, start ticket
-//    or throw is a wrong answer, not a stale one.
+//    or throw is a wrong answer, not a stale one, and /api/turn hands out
+//    short-lived credentials (docs/CFTURN-p2p-spec.md).
 
-const VERSION = "rpsgame-v3";
+const VERSION = "rpsgame-v4";
 
 const SHELL = `rpsgame-shell-${VERSION}`;
 
