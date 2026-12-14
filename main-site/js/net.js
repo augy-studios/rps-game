@@ -11,11 +11,15 @@
 // PeerJS is loaded only when somebody hosts or joins, and is never cached by
 // the service worker. Everything else in the app works without it.
 
+import { getPlayerId, validPlayerId } from "./player-id.js";
+
 const PEERJS_URL = "https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js";
 const PEER_PREFIX = "rpsgame-";
 const CODE_ALPHABET = "BCDFGHJKLMNPQRSTVWXYZ23456789";
 export const CODE_LENGTH = 6;
-export const PROTOCOL_VERSION = 1;
+export const BANNED_PIDS_KEY = "rpsgame.bannedPids";
+export const BANNED_PIDS_MAX = 50;
+export const PROTOCOL_VERSION = 2;
 const CONNECT_TIMEOUT_MS = 15000;
 
 // Supplying `config` replaces PeerJS's default, which includes PeerJS's own
@@ -167,6 +171,12 @@ class Connection extends EventTarget {
     this.dispatchEvent(new CustomEvent("status", { detail: { status, ...detail } }));
   }
 
+  // A message from a link, before anyone sees it. The host refuses banned
+  // guests here; everything else is let through.
+  accept() {
+    return true;
+  }
+
   bindLink(link) {
     // A link that closes without ever opening never reached the other device.
     let everOpened = false;
@@ -183,6 +193,7 @@ class Connection extends EventTarget {
     });
     link.on("data", (message) => {
       if (!message || typeof message !== "object" || typeof message.type !== "string") return;
+      if (!this.accept(link, message)) return;
       this.dispatchEvent(new CustomEvent("message", { detail: { message, from: link.peer } }));
     });
     link.on("close", finish);
@@ -216,9 +227,11 @@ class Connection extends EventTarget {
 /* ---- host ---- */
 
 export class Host extends Connection {
-  constructor({ maxGuests = 1 } = {}) {
+  constructor({ maxGuests = 1, bannedPids = new Set() } = {}) {
     super();
     this.maxGuests = maxGuests;
+    this.bannedPids = bannedPids; // hidden player ids the host removed (js/player-id.js), kept across a reload
+    this.pids = new Map(); // guest peer id -> its player id, from its hello. Never sent anywhere.
     this.links = new Map(); // guest peer id -> open link
     this.banned = new Set(); // peer ids the host removed, for this session
   }
@@ -266,6 +279,25 @@ export class Host extends Connection {
     this.refreshStatus();
   }
 
+  // A hello from a banned player id gets "kicked" and its link closed before
+  // the game sees it, so it never takes a seat.
+  accept(link, message) {
+    if (message.type !== "hello") return true;
+    const pid = validPlayerId(message.pid);
+    if (pid) this.pids.set(link.peer, pid);
+    if (!pid || !this.bannedPids.has(pid)) return true;
+    try {
+      link.send({ type: "kicked" });
+    } catch {
+      // Already closing.
+    }
+    this.links.delete(link.peer);
+    this.pids.delete(link.peer);
+    link.close({ flush: true });
+    this.refreshStatus();
+    return false;
+  }
+
   onLinkClosed(link) {
     // Links this end dropped, and links that never opened, are not in the map.
     if (this.links.get(link.peer) !== link) return;
@@ -290,6 +322,8 @@ export class Host extends Connection {
   kick(id) {
     const link = this.links.get(id);
     this.banned.add(id);
+    const pid = this.pids.get(id);
+    if (pid && this.bannedPids.size < BANNED_PIDS_MAX) this.bannedPids.add(pid);
     if (!link) return false;
     try {
       link.send({ type: "kicked" });
@@ -368,7 +402,7 @@ export class Guest extends Connection {
     if (link !== this.link) return;
     clearTimeout(this.timer);
     this.setStatus("connected");
-    this.send({ type: "hello", v: PROTOCOL_VERSION });
+    this.send({ type: "hello", v: PROTOCOL_VERSION, pid: getPlayerId() });
   }
 
   onLinkClosed(link, everOpened) {
@@ -410,5 +444,42 @@ export class Guest extends Connection {
   close() {
     this.hangUp();
     this.setStatus("idle");
+  }
+}
+
+/* ---- banned player ids, kept for this tab ---- */
+
+function tabStorage() {
+  try {
+    return sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+// So a host that reloads and hosts the same code again still refuses them.
+export function loadBannedPids(set, storage = tabStorage()) {
+  try {
+    const list = JSON.parse(storage?.getItem(BANNED_PIDS_KEY) ?? "[]");
+    if (Array.isArray(list)) for (const id of list.slice(0, BANNED_PIDS_MAX)) if (validPlayerId(id)) set.add(id);
+  } catch {
+    // Unreadable: no bans restored.
+  }
+}
+
+export function saveBannedPids(set, storage = tabStorage()) {
+  try {
+    storage?.setItem(BANNED_PIDS_KEY, JSON.stringify([...set].slice(-BANNED_PIDS_MAX)));
+  } catch {
+    // Storage refused: the bans last until the page does.
+  }
+}
+
+export function clearBannedPids(set, storage = tabStorage()) {
+  set.clear();
+  try {
+    storage?.removeItem(BANNED_PIDS_KEY);
+  } catch {
+    // Nothing to clear.
   }
 }

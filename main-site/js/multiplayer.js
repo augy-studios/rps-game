@@ -22,6 +22,7 @@
 //   { type: "takeback", game, count }            guest to host, asking to undo
 //   { type: "takeback-cancel" }                  guest to host, withdrawing that
 //   { type: "takeback-answer", yes }             guest to host, on the host's request
+//   { type: "hello", v, pid }                    guest to host; pid is its hidden player id
 //   { type: "ping" }                             guest to host, the guest's heartbeat
 //   chat, chatSlow and kicked                    see chat.js
 //
@@ -37,6 +38,9 @@ import {
   normaliseCode,
   CODE_LENGTH,
   PROTOCOL_VERSION,
+  loadBannedPids,
+  saveBannedPids,
+  clearBannedPids,
   getRelayIceServers,
   RELAY_TIMEOUT_MS,
 } from "./net.js";
@@ -50,6 +54,10 @@ import { createHostRelay, readRelayed } from "./chat.js";
 import { MatchSearch, formatWait } from "./matchmaking.js";
 import { chatEnabled } from "./chat-core.js";
 import * as chat from "./chat.js";
+
+// Hidden player ids this host removed (js/player-id.js). They outlast the
+// restart a kick causes and a reload that hosts the same code again.
+const bannedPids = new Set();
 
 const HOST_CODE_KEY = "rpsgame.hostCode";
 const LAST_CODE_KEY = "rpsgame.lastCode";
@@ -243,11 +251,12 @@ function kickGuest() {
   const id = guestId();
   if (role !== "host" || !host || !id) return;
   host.kick(id);
+  saveBannedPids(bannedPids);
   // As when a guest leaves: this game and its code are spent.
   spendCode();
   game.endGame();
   chat.reset();
-  startHosting(plan);
+  startHosting(plan, true);
   setNetStatus("You removed your opponent. Share the new code to play again.");
 }
 
@@ -285,7 +294,9 @@ function joinLink(c) {
   return `${location.origin}/?join=${c}`;
 }
 
-async function startHosting(next) {
+// `keepBans` is for the restart after a kick or a leave: a new code, the same
+// session, so the bans stay. Any other new code starts clean.
+async function startHosting(next, keepBans = false) {
   closeAll();
   relay = null;
   chat.reset();
@@ -293,6 +304,7 @@ async function startHosting(next) {
   plan = { bestOf: next.bestOf, practice: next.practice };
   netGame = 0;
   const online = onlineMatch?.role === "host";
+  const reusedCode = !online && !resumedHost && readStored(HOST_CODE_KEY) !== null;
   // An online match hosts under the code the queue gave out, and leaves the
   // player's own host code alone. So does one reopened after a reload.
   if (online) code = onlineMatch.code;
@@ -301,6 +313,8 @@ async function startHosting(next) {
     code = readStored(HOST_CODE_KEY) ?? generateCode();
     store.set(HOST_CODE_KEY, code);
   }
+  if (resumedHost || (!online && reusedCode)) loadBannedPids(bannedPids);
+  else if (!keepBans) clearBannedPids(bannedPids);
 
   game.showPanel("net");
   resetNetPanel();
@@ -319,7 +333,7 @@ async function startHosting(next) {
   }
   setNetStatus(navigator.onLine === false ? "Network games need a connection to pair." : "Setting up the code.");
 
-  const mine = new Host({ maxGuests: 1 });
+  const mine = new Host({ maxGuests: 1, bannedPids });
   host = mine;
   mine.addEventListener("status", ({ detail }) => {
     if (host !== mine) return;
@@ -383,6 +397,7 @@ function restartWithFreshCode() {
 }
 
 function stopHosting() {
+  clearBannedPids(bannedPids); // leaving on purpose ends the bans
   clearTimeout(hostWaitTimer);
   clearTimeout(resumeTimer);
   resumedHost = null;
@@ -526,7 +541,7 @@ function onHostMessage(message, from) {
       // Leaving on purpose: this code is spent, and the game with it.
       spendCode();
       game.endGame();
-      startHosting(plan);
+      startHosting(plan, true);
       setNetStatus("Your opponent left. Share the new code to play again.");
       return;
     default:

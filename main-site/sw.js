@@ -36,7 +36,7 @@
 //    or throw is a wrong answer, not a stale one, and /api/turn hands out
 //    short-lived credentials (docs/CFTURN-p2p-spec.md).
 
-const VERSION = "rpsgame-v7";
+const VERSION = "rpsgame-v8";
 
 const SHELL = `rpsgame-shell-${VERSION}`;
 
@@ -68,6 +68,7 @@ const PRECACHE = [
   "/js/matchmaking.js",
   "/js/multiplayer.js",
   "/js/net.js",
+  "/js/player-id.js",
   "/js/qr.js",
   "/js/replay.js",
   "/js/rules.js",

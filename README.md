@@ -111,6 +111,8 @@ sent and incoming chat dropped; a host still relays for others). The host can
 remove a guest: the guest is told, its peer id is refused for the rest of that
 session and it does not rejoin on reload.
 
+Kicks also use a hidden random per-browser id, so a reload doesn't get round them. The id isn't the leaderboard key and never leaves the game connection.
+
 ## Privacy
 
 Network games are introduced by PeerJS's public broker, which sees both
