@@ -55,6 +55,10 @@ const HOST_CODE_KEY = "rpsgame.hostCode";
 const LAST_CODE_KEY = "rpsgame.lastCode";
 // The guest's sealed pick, so a reload mid-round can still open it.
 const GUEST_PICK_KEY = "rpsgame.guestPick";
+// sessionStorage: the online match this tab is in, so a reload can reopen it
+// as an ordinary party. Dropped after this long, or when the party ends.
+const MATCH_KEY = "rpsgame.onlineMatch";
+const MATCH_KEEP_MS = 15 * 60 * 1000;
 // sessionStorage: the code that last needed the relay, in this tab.
 const RELAY_KEY = "rpsgame.relayCode";
 // Warm the relay credentials while a slow direct attempt is still running.
@@ -104,6 +108,11 @@ let search = null;
 let searchTimer = null;
 let searchPlan = null;
 let onlineMatch = null;
+// Host after a reload: { code, until } while this party is a reopened online
+// match. It hosts under the match's code, leaves the personal host code
+// alone, and retries while the broker still holds the old registration.
+let resumedHost = null;
+let resumeTimer = null;
 let hostWaitTimer = null;
 let joinRetryTimer = null;
 
@@ -235,8 +244,7 @@ function kickGuest() {
   if (role !== "host" || !host || !id) return;
   host.kick(id);
   // As when a guest leaves: this game and its code are spent.
-  if (onlineMatch) endOnline();
-  else store.remove(HOST_CODE_KEY);
+  spendCode();
   game.endGame();
   chat.reset();
   startHosting(plan);
@@ -286,8 +294,9 @@ async function startHosting(next) {
   netGame = 0;
   const online = onlineMatch?.role === "host";
   // An online match hosts under the code the queue gave out, and leaves the
-  // player's own host code alone.
+  // player's own host code alone. So does one reopened after a reload.
   if (online) code = onlineMatch.code;
+  else if (resumedHost) code = resumedHost.code;
   else {
     code = readStored(HOST_CODE_KEY) ?? generateCode();
     store.set(HOST_CODE_KEY, code);
@@ -301,6 +310,9 @@ async function startHosting(next) {
   $("hostRules").textContent = `Best of ${plan.bestOf}, ${plan.practice ? "practice" : "for the leaderboard"}.`;
   $("copyLinkLabel").textContent = "Copy link";
   $("newCodeBtn").classList.toggle("hidden", online);
+  if (resumedHost) {
+    $("matchNote").textContent = `Reopened your online match: players can rejoin with code ${code}.`;
+  }
   if (online) {
     showMatchFound();
     hostWaitTimer = setTimeout(onHostWaitOver, MATCH_HOST_WAIT_MS);
@@ -311,6 +323,15 @@ async function startHosting(next) {
   host = mine;
   mine.addEventListener("status", ({ detail }) => {
     if (host !== mine) return;
+    if (detail.taken && resumedHost && Date.now() < resumedHost.until) {
+      // The broker has not let go of the old registration yet.
+      setNetStatus("Waiting for the code to be free.");
+      clearTimeout(resumeTimer);
+      resumeTimer = setTimeout(() => {
+        if (host === mine && resumedHost) startHosting(plan);
+      }, MATCH_JOIN_RETRY_MS);
+      return;
+    }
     if (detail.taken && !retriedTaken && !onlineMatch) {
       // Another tab holds it, or the broker has not let go of it yet.
       retriedTaken = true;
@@ -353,12 +374,19 @@ function onHostStatus({ status, message }) {
 
 function restartWithFreshCode() {
   if (onlineMatch) return;
+  if (resumedHost) {
+    resumedHost = null;
+    clearMatch();
+  }
   store.remove(HOST_CODE_KEY);
   startHosting(plan);
 }
 
 function stopHosting() {
   clearTimeout(hostWaitTimer);
+  clearTimeout(resumeTimer);
+  resumedHost = null;
+  clearMatch();
   relay = null;
   chat.reset();
   host?.close();
@@ -496,8 +524,7 @@ function onHostMessage(message, from) {
       return;
     case "bye":
       // Leaving on purpose: this code is spent, and the game with it.
-      if (onlineMatch) endOnline();
-      else store.remove(HOST_CODE_KEY);
+      spendCode();
       game.endGame();
       startHosting(plan);
       setNetStatus("Your opponent left. Share the new code to play again.");
@@ -670,7 +697,10 @@ function onGuestStatus({ status, message, type }) {
     }, MATCH_JOIN_RETRY_MS);
     return;
   } else if (status === "unreachable" || status === "error") {
-    if (onlineMatch) $("matchAgainBtn").classList.remove("hidden");
+    if (onlineMatch) {
+      $("matchAgainBtn").classList.remove("hidden");
+      clearMatch();
+    }
     const text = status === "unreachable" ? UNREACHABLE : message;
     if (inGame) {
       renderBar(text);
@@ -840,6 +870,7 @@ function leaveGuest() {
   guest?.leave();
   guest = null;
   role = null;
+  clearMatch();
   chat.reset();
   setGuestPick(null);
   cheated = false;
@@ -849,6 +880,88 @@ function leaveGuest() {
 }
 
 /* ---- online matches ---- */
+
+function saveMatch(m, next) {
+  try {
+    sessionStorage.setItem(
+      MATCH_KEY,
+      JSON.stringify({
+        role: m.role,
+        code: m.code,
+        size: 2,
+        players: m.players,
+        settings: m.settings,
+        plan: m.role === "host" && next ? { bestOf: next.bestOf, practice: next.practice } : null,
+        t: Date.now(),
+      })
+    );
+  } catch {
+    // Storage blocked: a reload simply does not reopen the match.
+  }
+}
+
+function clearMatch() {
+  try {
+    sessionStorage.removeItem(MATCH_KEY);
+  } catch {
+    // As above.
+  }
+}
+
+// The stored match if it is well formed and fresh, otherwise nothing.
+export function readMatch(now = Date.now(), raw = null) {
+  let saved = null;
+  try {
+    saved = JSON.parse(raw ?? sessionStorage.getItem(MATCH_KEY) ?? "null");
+  } catch {
+    return null;
+  }
+  if (!saved || typeof saved !== "object") return null;
+  if (saved.role !== "host" && saved.role !== "guest") return null;
+  if (!isValidCode(saved.code) || normaliseCode(saved.code) !== saved.code) return null;
+  if (!Number.isFinite(saved.t) || saved.t > now || now - saved.t > MATCH_KEEP_MS) return null;
+  let plan = null;
+  if (saved.role === "host") {
+    if (!saved.plan || !validBestOf(saved.plan.bestOf)) return null;
+    plan = { bestOf: saved.plan.bestOf, practice: saved.plan.practice === true };
+  }
+  const players = Array.isArray(saved.players)
+    ? saved.players
+        .slice(0, 2)
+        .map((p) => ({ name: typeof p?.name === "string" ? p.name.slice(0, 30) : "", host: p?.host === true }))
+    : [];
+  const settings = saved.settings && typeof saved.settings === "object" ? saved.settings : {};
+  return { role: saved.role, code: saved.code, players, settings, plan, t: saved.t };
+}
+
+// After a reload: host again under the same code, or rejoin it. Never a new
+// search. Either way it is an ordinary party from here.
+function resumeOnlineMatch() {
+  const m = readMatch();
+  if (!m) {
+    clearMatch();
+    return false;
+  }
+  if (m.role === "host") {
+    resumedHost = { code: m.code, until: Date.now() + MATCH_JOIN_WINDOW_MS };
+    saveMatch(m, m.plan);
+    startHosting(m.plan);
+  } else {
+    saveMatch(m);
+    onlineMatch = { role: "guest", code: m.code, players: m.players, settings: m.settings, joinUntil: Date.now() + MATCH_JOIN_WINDOW_MS };
+    join(m.code);
+  }
+  return true;
+}
+
+// This party's code is spent (the opponent left or was removed).
+function spendCode() {
+  if (onlineMatch) endOnline();
+  else if (resumedHost) {
+    resumedHost = null;
+    clearMatch();
+  } else store.remove(HOST_CODE_KEY);
+}
 
 function resetNetPanel() {
   $("netTitle").textContent = onlineMatch ? "Online match" : "Network game";
@@ -896,7 +1009,10 @@ function endOnline() {
   cancelSearch();
   clearTimeout(hostWaitTimer);
   clearTimeout(joinRetryTimer);
+  clearTimeout(resumeTimer);
   onlineMatch = null;
+  resumedHost = null;
+  clearMatch();
 }
 
 function startSearch(next) {
@@ -955,6 +1071,7 @@ function onMatched(d) {
     $("matchAgainBtn").classList.remove("hidden");
     return;
   }
+  saveMatch(onlineMatch, searchPlan);
   if (d.role === "host") startHosting(searchPlan);
   else join(d.code);
 }
@@ -1134,6 +1251,9 @@ export function initMultiplayer({ joinCode } = {}) {
   });
 
   // From a join link, or from last time.
+  // A reload during an online match reopens it, unless this load is a join link.
+  if (!joinCode) resumeOnlineMatch();
+
   const initial = normaliseCode(joinCode) || readStored(LAST_CODE_KEY) || "";
   if (initial) $("joinInput").value = initial;
   hydrateIcons($("net"));

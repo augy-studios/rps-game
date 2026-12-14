@@ -87,6 +87,12 @@ Migrations to run in the Supabase SQL editor, in order:
 `migrations/002_uwugames_matchmaking.sql` (shared queue, safe to run again) and
 `migrations/003_rpsgame_match_skill.sql`.
 
+If the page is reloaded during an online match, it is reopened as an ordinary
+party: this tab remembers the match in `sessionStorage` for 15 minutes, the
+host hosts again under the same code (its personal host code is untouched) and
+the guest rejoins it, retrying while the host reloads. Leaving or cancelling
+forgets it, and a reload never starts a new search.
+
 Add this Vercel Firewall rule by hand: path `/api/match`, keyed by IP, 120
 requests per 60 seconds, action Deny.
 
