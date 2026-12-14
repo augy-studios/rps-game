@@ -90,6 +90,21 @@ Migrations to run in the Supabase SQL editor, in order:
 Add this Vercel Firewall rule by hand: path `/api/match`, keyed by IP, 120
 requests per 60 seconds, action Deny.
 
+## Live chat
+
+Every network game and online match has a chat button once two devices are
+connected. It is peer to peer only: messages go over the game's own connection,
+relayed by the host, and are never sent to or stored on a server. They are gone
+when the game ends. Text is up to 140 characters, run through the GFTV word
+filter (`js/chat-core.js`, the same lists as links.gftv.asia) with links
+replaced, plus one-tap quick reactions. The host does the cleaning and allows
+three messages per sender every five seconds, so a modified guest cannot skip
+either. A player can mute the other on their own device, and turn chat off for
+the whole browser from Settings or the panel (off means no button, nothing
+sent and incoming chat dropped; a host still relays for others). The host can
+remove a guest: the guest is told, its peer id is refused for the rest of that
+session and it does not rejoin on reload.
+
 ## Privacy
 
 Network games are introduced by PeerJS's public broker, which sees both

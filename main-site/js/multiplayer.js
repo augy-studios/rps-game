@@ -23,6 +23,7 @@
 //   { type: "takeback-cancel" }                  guest to host, withdrawing that
 //   { type: "takeback-answer", yes }             guest to host, on the host's request
 //   { type: "ping" }                             guest to host, the guest's heartbeat
+//   chat, chatSlow and kicked                    see chat.js
 //
 // The host's snapshot carries its own hash for the round, whether the
 // guest's is in, and `proof`, the host's pick opened with its salt once both
@@ -45,7 +46,10 @@ import { qrToSvg } from "./qr.js";
 import { copyText, hydrateIcons, store } from "./ui.js";
 import { api, clientKey } from "./api.js";
 import { getSettings } from "./settings.js";
+import { createHostRelay, readRelayed } from "./chat.js";
 import { MatchSearch, formatWait } from "./matchmaking.js";
+import { chatEnabled } from "./chat-core.js";
+import * as chat from "./chat.js";
 
 const HOST_CODE_KEY = "rpsgame.hostCode";
 const LAST_CODE_KEY = "rpsgame.lastCode";
@@ -70,6 +74,7 @@ const GUEST_STALE_MS = 2000;
 // How often the guest sends its commit or reveal again while the host's
 // snapshots say it has not arrived.
 const RESEND_MS = 600;
+const KICKED_TEXT = "The host removed you from the game.";
 const HASH = /^[0-9a-f]{64}$/;
 const SALT = /^[0-9a-f]{16}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -88,6 +93,9 @@ let lastHeard = 0;
 let lastState = 0;
 let reconnects = 0;
 let wakeLock = null;
+
+// Chat, host side: one relay per hosted session.
+let relay = null;
 
 // Online match: the search under way, the match being played into, and the
 // timers that go with them. onlineMatch is { role, code, players, settings,
@@ -188,6 +196,76 @@ const adapter = {
   },
 };
 
+/* ---- chat ---- */
+
+// Names come from this device's own knowledge, never from a message.
+function seatName(seat) {
+  if (seat === 0) {
+    if (role === "host") return getSettings().name || "Host";
+    return onlineMatch?.players.find((p) => p.host)?.name || "Host";
+  }
+  return onlineMatch?.players.find((p) => !p.host)?.name || "Guest";
+}
+
+function mySeat() {
+  return role === "host" ? 0 : 1;
+}
+
+// The host's path for its own text and for a guest's: clean, rate limit,
+// then show it here and send it to every guest, the sender included.
+function relayChat(senderId, seat, raw) {
+  if (role !== "host" || !host) return;
+  relay ??= createHostRelay({ nameOf: seatName });
+  const out = relay.handle(senderId, seat, raw);
+  if (out.slow) {
+    if (seat === 0) chat.slowDown();
+    else host.send({ type: "chatSlow" }, senderId);
+  } else if (out.msg) {
+    host.send(out.msg);
+    chat.addMessage(out.msg);
+  }
+}
+
+function guestId() {
+  return [...(host?.links.keys() ?? [])][0] ?? null;
+}
+
+function kickGuest() {
+  const id = guestId();
+  if (role !== "host" || !host || !id) return;
+  host.kick(id);
+  // As when a guest leaves: this game and its code are spent.
+  if (onlineMatch) endOnline();
+  else store.remove(HOST_CODE_KEY);
+  game.endGame();
+  chat.reset();
+  startHosting(plan);
+  setNetStatus("You removed your opponent. Share the new code to play again.");
+}
+
+function onKicked() {
+  leaveGuest();
+  endOnline();
+  store.remove(GUEST_PICK_KEY);
+  game.endGame();
+  chat.reset();
+  $("playNote").textContent = KICKED_TEXT;
+}
+
+const chatAdapter = {
+  connected: () => (role === "host" || role === "guest") && adapter.connected(),
+  mySeat,
+  peers() {
+    const seat = mySeat() ^ 1;
+    return [{ seat, name: seatName(seat), kickable: role === "host" }];
+  },
+  sendText(text) {
+    if (role === "host") relayChat("host", 0, text);
+    else if (role === "guest" && guest?.status === "connected") guest.send({ type: "chat", text });
+  },
+  kick: () => kickGuest(),
+};
+
 /* ---- hosting ---- */
 
 function readStored(key) {
@@ -201,6 +279,8 @@ function joinLink(c) {
 
 async function startHosting(next) {
   closeAll();
+  relay = null;
+  chat.reset();
   role = "host";
   plan = { bestOf: next.bestOf, practice: next.practice };
   netGame = 0;
@@ -279,6 +359,8 @@ function restartWithFreshCode() {
 
 function stopHosting() {
   clearTimeout(hostWaitTimer);
+  relay = null;
+  chat.reset();
   host?.close();
   host = null;
   role = null;
@@ -409,6 +491,9 @@ function onHostMessage(message, from) {
         else game.setTakeback(null);
       }
       break;
+    case "chat":
+      if (typeof message.text === "string") relayChat(from, 1, message.text);
+      return;
     case "bye":
       // Leaving on purpose: this code is spent, and the game with it.
       if (onlineMatch) endOnline();
@@ -447,6 +532,7 @@ export async function join(input, { forceRelay = false } = {}) {
     hostHashes.clear();
     checked.clear();
     cheated = false;
+    chat.reset();
   }
   closeAll();
   role = "guest";
@@ -642,6 +728,17 @@ function onGuestMessage(message) {
       onGuestState(message);
       renderBar();
       return;
+    case "chat": {
+      const m = chatEnabled() ? readRelayed(message) : null;
+      if (m) chat.addMessage(m);
+      return;
+    }
+    case "chatSlow":
+      chat.slowDown();
+      return;
+    case "kicked":
+      onKicked();
+      return;
     case "full":
       setNetStatus("That game already has two players.", true);
       return;
@@ -743,6 +840,7 @@ function leaveGuest() {
   guest?.leave();
   guest = null;
   role = null;
+  chat.reset();
   setGuestPick(null);
   cheated = false;
   store.remove(LAST_CODE_KEY);
@@ -900,6 +998,7 @@ function renderBar(problem) {
   const bar = $("netBar");
   if (!g || g.mode !== "network") {
     bar.classList.add("hidden");
+    chat.refresh();
     return;
   }
   let tone = "busy";
@@ -942,6 +1041,8 @@ function renderBar(problem) {
   if (bar.dataset.tone !== tone) bar.dataset.tone = tone;
   if ($("netBarText").textContent !== text) $("netBarText").textContent = text;
   bar.classList.remove("hidden");
+  $("kickBtn").classList.toggle("hidden", !(role === "host" && host?.links.size));
+  chat.refresh();
 }
 
 async function acquireWakeLock() {
@@ -1011,6 +1112,8 @@ export function initMultiplayer({ joinCode } = {}) {
     const next = searchPlan;
     if (next) startSearch(next);
   });
+  $("kickBtn").addEventListener("click", () => chat.requestKick(seatName(1)));
+  chat.initChat(chatAdapter);
   $("netCancelBtn").addEventListener("click", () => {
     endOnline();
     if (role === "host") stopHosting();
