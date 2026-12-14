@@ -67,6 +67,29 @@ dashboard. To switch the relay off, fastest first:
 Credentials already handed out last up to four hours unless the key is
 deleted. Details in `docs/CFTURN-p2p-spec.md`.
 
+## Online matches
+
+"Find a match" on the network setup pairs a player with a stranger who is
+searching too. The browser polls `POST /api/match` about every two seconds
+(`js/matchmaking.js`); the server keeps one queue for every uwugames app
+(`uwugames_matchmaking`). Only 2-player searches exist here. Players are paired
+by skill first: the window starts at plus or minus 0.1 of a 0 to 1 percentile
+and widens until, after 30 seconds, anyone matches. Skill comes from the
+server, never the browser: `rpsgame_match_skill(client_key)` ranks this
+browser's rounds won on the leaderboard among all browsers, counting games
+against the computer and the host side of network games (a guest side keeps no
+client key). No history means unrated, treated as 0.5, and so does the
+function not being applied yet. The longest-waiting player hosts, and their
+best-of and scoring apply; the other player joins their code and sees those
+options on the "Match found" screen. Ranked games stay ranked.
+
+Migrations to run in the Supabase SQL editor, in order:
+`migrations/002_uwugames_matchmaking.sql` (shared queue, safe to run again) and
+`migrations/003_rpsgame_match_skill.sql`.
+
+Add this Vercel Firewall rule by hand: path `/api/match`, keyed by IP, 120
+requests per 60 seconds, action Deny.
+
 ## Privacy
 
 Network games are introduced by PeerJS's public broker, which sees both

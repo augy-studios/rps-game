@@ -7,8 +7,9 @@
 // What happens to each request:
 //
 //   navigation              the shell this worker owns, network if absent
-//   /api/                   not intercepted: the leaderboard and the TURN
-//                           credentials (/api/turn, POST) need the network
+//   /api/                   not intercepted: the leaderboard, the TURN
+//                           credentials (/api/turn, POST) and online match
+//                           searches (/api/match, POST) need the network
 //   same origin assets      cache first
 //   Google Fonts            cache first, in a cache that outlives versions
 //   other cross origin      not intercepted (analytics, ads, and PeerJS and
@@ -35,7 +36,7 @@
 //    or throw is a wrong answer, not a stale one, and /api/turn hands out
 //    short-lived credentials (docs/CFTURN-p2p-spec.md).
 
-const VERSION = "rpsgame-v4";
+const VERSION = "rpsgame-v5";
 
 const SHELL = `rpsgame-shell-${VERSION}`;
 
@@ -62,6 +63,7 @@ const PRECACHE = [
   "/js/game.js",
   "/js/icons.js",
   "/js/leaderboard.js",
+  "/js/matchmaking.js",
   "/js/multiplayer.js",
   "/js/net.js",
   "/js/qr.js",

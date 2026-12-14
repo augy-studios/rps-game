@@ -104,6 +104,7 @@ export function renderSetup() {
   $("playNote").textContent = MODE_NOTES[setup.mode];
   $("scoringNote").textContent = SCORING_NOTES[setup.scoring];
   $("joinForm").classList.toggle("hidden", setup.mode !== "network");
+  $("matchBox").classList.toggle("hidden", setup.mode !== "network");
   $("startLabel").textContent = launching ? "Starting" : setup.mode === "network" ? "Host a game" : "Start game";
   $("startBtn").disabled = launching;
 }
@@ -134,6 +135,18 @@ function onStart() {
     return;
   }
   launch({ mode: "computer", bestOf, practice });
+}
+
+// What this player would host with, for an online match; null (and the
+// custom field flagged) when the best-of is not a valid number.
+export function hostPlan() {
+  const bestOf = bestOfFromSetup();
+  if (bestOf === undefined) {
+    $("bestNote").textContent = `Enter an odd number from ${MIN_BEST_OF} to ${MAX_BEST_OF}.`;
+    shake($("customBest"));
+    return null;
+  }
+  return { bestOf, practice: setup.scoring === "practice" };
 }
 
 function setLaunching(on) {

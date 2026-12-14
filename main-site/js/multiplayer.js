@@ -43,6 +43,9 @@ import * as game from "./game.js";
 import { validPick, validBestOf, roundsFromText, tally, packRound, unpackRound, MAX_ROUNDS } from "./rules.js";
 import { qrToSvg } from "./qr.js";
 import { copyText, hydrateIcons, store } from "./ui.js";
+import { api, clientKey } from "./api.js";
+import { getSettings } from "./settings.js";
+import { MatchSearch, formatWait } from "./matchmaking.js";
 
 const HOST_CODE_KEY = "rpsgame.hostCode";
 const LAST_CODE_KEY = "rpsgame.lastCode";
@@ -52,6 +55,11 @@ const GUEST_PICK_KEY = "rpsgame.guestPick";
 const RELAY_KEY = "rpsgame.relayCode";
 // Warm the relay credentials while a slow direct attempt is still running.
 const PREFETCH_AFTER_MS = 5000;
+// Online matches: how long a host waits for the matched player, how long a
+// guest keeps trying while the host registers, and how often.
+const MATCH_HOST_WAIT_MS = 30000;
+const MATCH_JOIN_WINDOW_MS = 20000;
+const MATCH_JOIN_RETRY_MS = 2000;
 const SNAPSHOT_MS = 50;
 const TICK_MS = 250;
 const PING_MS = 1000;
@@ -80,6 +88,16 @@ let lastHeard = 0;
 let lastState = 0;
 let reconnects = 0;
 let wakeLock = null;
+
+// Online match: the search under way, the match being played into, and the
+// timers that go with them. onlineMatch is { role, code, players, settings,
+// joinUntil }; null for hosting and joining by code.
+let search = null;
+let searchTimer = null;
+let searchPlan = null;
+let onlineMatch = null;
+let hostWaitTimer = null;
+let joinRetryTimer = null;
 
 // Guest: which route this attempt takes, and relay credentials fetched
 // early while the direct attempt was still trying.
@@ -131,6 +149,7 @@ const adapter = {
     renderBar();
   },
   host(next) {
+    endOnline();
     startHosting(next);
   },
   pick(p) {
@@ -185,24 +204,34 @@ async function startHosting(next) {
   role = "host";
   plan = { bestOf: next.bestOf, practice: next.practice };
   netGame = 0;
-  code = readStored(HOST_CODE_KEY) ?? generateCode();
-  store.set(HOST_CODE_KEY, code);
+  const online = onlineMatch?.role === "host";
+  // An online match hosts under the code the queue gave out, and leaves the
+  // player's own host code alone.
+  if (online) code = onlineMatch.code;
+  else {
+    code = readStored(HOST_CODE_KEY) ?? generateCode();
+    store.set(HOST_CODE_KEY, code);
+  }
 
   game.showPanel("net");
-  $("hostView").classList.remove("hidden");
+  resetNetPanel();
+  $("hostView").classList.toggle("hidden", online);
   $("hostCode").textContent = code;
-  $("hostQr").innerHTML = qrToSvg(joinLink(code));
+  $("hostQr").innerHTML = online ? "" : qrToSvg(joinLink(code));
   $("hostRules").textContent = `Best of ${plan.bestOf}, ${plan.practice ? "practice" : "for the leaderboard"}.`;
   $("copyLinkLabel").textContent = "Copy link";
-  $("newCodeBtn").classList.remove("hidden");
-  $("netRetryBtn").classList.add("hidden");
+  $("newCodeBtn").classList.toggle("hidden", online);
+  if (online) {
+    showMatchFound();
+    hostWaitTimer = setTimeout(onHostWaitOver, MATCH_HOST_WAIT_MS);
+  }
   setNetStatus(navigator.onLine === false ? "Network games need a connection to pair." : "Setting up the code.");
 
   const mine = new Host({ maxGuests: 1 });
   host = mine;
   mine.addEventListener("status", ({ detail }) => {
     if (host !== mine) return;
-    if (detail.taken && !retriedTaken) {
+    if (detail.taken && !retriedTaken && !onlineMatch) {
       // Another tab holds it, or the broker has not let go of it yet.
       retriedTaken = true;
       restartWithFreshCode();
@@ -230,7 +259,10 @@ async function startHosting(next) {
 function onHostStatus({ status, message }) {
   if (status === "error") {
     if (game.current()?.mode === "network") renderBar(message);
-    else setNetStatus(message, true);
+    else {
+      setNetStatus(message, true);
+      if (onlineMatch) $("matchAgainBtn").classList.remove("hidden");
+    }
     return;
   }
   if (status === "waiting" && !game.current()) setNetStatus("Waiting for the other device to join.");
@@ -240,11 +272,13 @@ function onHostStatus({ status, message }) {
 }
 
 function restartWithFreshCode() {
+  if (onlineMatch) return;
   store.remove(HOST_CODE_KEY);
   startHosting(plan);
 }
 
 function stopHosting() {
+  clearTimeout(hostWaitTimer);
   host?.close();
   host = null;
   role = null;
@@ -340,6 +374,7 @@ function onHostMessage(message, from) {
         host.send({ type: "old", v: PROTOCOL_VERSION }, from);
         return;
       }
+      clearTimeout(hostWaitTimer);
       if (!g || g.mode !== "network") startNetworkGame();
       else broadcast();
       renderBar();
@@ -376,7 +411,8 @@ function onHostMessage(message, from) {
       break;
     case "bye":
       // Leaving on purpose: this code is spent, and the game with it.
-      store.remove(HOST_CODE_KEY);
+      if (onlineMatch) endOnline();
+      else store.remove(HOST_CODE_KEY);
       game.endGame();
       startHosting(plan);
       setNetStatus("Your opponent left. Share the new code to play again.");
@@ -392,6 +428,9 @@ function onHostMessage(message, from) {
 
 export async function join(input, { forceRelay = false } = {}) {
   const c = normaliseCode(input);
+  // Joining another code by hand leaves the online match behind.
+  if (onlineMatch && onlineMatch.code !== c) endOnline();
+  if (!onlineMatch) cancelSearch();
   if (!isValidCode(c)) {
     setNetStatus(`A code is ${CODE_LENGTH} characters.`, true);
     const field = $("joinInput");
@@ -417,10 +456,13 @@ export async function join(input, { forceRelay = false } = {}) {
 
   if (!game.current() || game.current().mode !== "network") {
     game.showPanel("net");
+    resetNetPanel();
     $("hostView").classList.add("hidden");
     $("newCodeBtn").classList.add("hidden");
+    if (onlineMatch) showMatchFound();
   }
   $("netRetryBtn").classList.add("hidden");
+  $("matchAgainBtn").classList.add("hidden");
   setNetStatus(navigator.onLine === false ? "Network games need a connection to pair." : `Connecting to ${c}.`);
 
   // Skip the direct attempt if this code needed the relay last time.
@@ -500,7 +542,7 @@ async function attempt(nextMode) {
 const UNREACHABLE =
   "Could not reach the other device. Try joining the same wifi, or turn on a hotspot on one and join it from the other. Check the code is still the one on screen.";
 
-function onGuestStatus({ status, message }) {
+function onGuestStatus({ status, message, type }) {
   const inGame = game.current()?.mode === "network";
 
   if (status === "connecting" && mode === "direct") {
@@ -532,7 +574,17 @@ function onGuestStatus({ status, message }) {
       setNetStatus("The connection dropped.", true);
       $("netRetryBtn").classList.remove("hidden");
     }
+  } else if (status === "error" && type === "peer-unavailable" && onlineMatch?.role === "guest" && Date.now() < onlineMatch.joinUntil) {
+    // The matched host may not have reached the broker yet.
+    setNetStatus("Waiting for the host to be ready.");
+    clearTimeout(joinRetryTimer);
+    const c = code;
+    joinRetryTimer = setTimeout(() => {
+      if (role === "guest" && code === c && onlineMatch) join(c);
+    }, MATCH_JOIN_RETRY_MS);
+    return;
   } else if (status === "unreachable" || status === "error") {
+    if (onlineMatch) $("matchAgainBtn").classList.remove("hidden");
     const text = status === "unreachable" ? UNREACHABLE : message;
     if (inGame) {
       renderBar(text);
@@ -698,10 +750,132 @@ function leaveGuest() {
   releaseWakeLock();
 }
 
+/* ---- online matches ---- */
+
+function resetNetPanel() {
+  $("netTitle").textContent = onlineMatch ? "Online match" : "Network game";
+  $("matchFound").classList.add("hidden");
+  $("matchNote").textContent = "";
+  $("matchAgainBtn").classList.add("hidden");
+  $("netRetryBtn").classList.add("hidden");
+}
+
+function optionText(settings) {
+  const out = [];
+  if (Number.isFinite(settings?.best_of)) out.push(`Best of ${settings.best_of}`);
+  if (typeof settings?.scoring === "string") out.push(settings.scoring);
+  return out.join(", ");
+}
+
+// "Match found": the players, host first, and the host's options.
+function showMatchFound() {
+  $("matchFound").classList.remove("hidden");
+  const list = $("matchPlayers");
+  list.replaceChildren();
+  onlineMatch.players.forEach((p, i) => {
+    const li = document.createElement("li");
+    li.textContent = p.name || "Player";
+    if (p.host) {
+      const tag = document.createElement("span");
+      tag.className = "host-tag";
+      tag.textContent = " (host)";
+      li.append(tag);
+    }
+    list.append(li);
+  });
+  const text = optionText(onlineMatch.settings);
+  $("matchSettings").textContent = text ? `Host's options: ${text}.` : "";
+}
+
+function cancelSearch() {
+  clearInterval(searchTimer);
+  searchTimer = null;
+  search?.cancel();
+  search = null;
+}
+
+function endOnline() {
+  cancelSearch();
+  clearTimeout(hostWaitTimer);
+  clearTimeout(joinRetryTimer);
+  onlineMatch = null;
+}
+
+function startSearch(next) {
+  endOnline();
+  if (role === "host") stopHosting();
+  else if (role === "guest") leaveGuest();
+  searchPlan = next;
+  const started = Date.now();
+  let others = 0;
+  const mine = new MatchSearch({
+    clientKey: clientKey(),
+    size: 2,
+    code: generateCode(),
+    name: getSettings().name ?? "",
+    settings: { best_of: next.bestOf, scoring: next.practice ? "Practice" : "Leaderboard" },
+  });
+  search = mine;
+
+  game.showPanel("net");
+  resetNetPanel();
+  $("hostView").classList.add("hidden");
+  $("newCodeBtn").classList.add("hidden");
+  $("netTitle").textContent = "Find a match";
+
+  const render = () => {
+    setNetStatus(`Searching for players… ${formatWait(Date.now() - started)}`);
+    $("matchNote").textContent = others === 1 ? "1 other is searching." : `${others} others are searching.`;
+  };
+  render();
+  searchTimer = setInterval(render, 1000);
+
+  mine.addEventListener("status", ({ detail }) => {
+    if (search !== mine) return;
+    others = detail.searching;
+    render();
+  });
+  mine.addEventListener("matched", ({ detail }) => {
+    if (search !== mine) return;
+    cancelSearch();
+    onMatched(detail);
+  });
+  mine.addEventListener("error", ({ detail }) => {
+    if (search !== mine) return;
+    cancelSearch();
+    $("matchNote").textContent = "";
+    setNetStatus(detail.message, true);
+    $("matchAgainBtn").classList.remove("hidden");
+  });
+  mine.start();
+}
+
+function onMatched(d) {
+  onlineMatch = { role: d.role, code: d.code, players: d.players, settings: d.settings, joinUntil: Date.now() + MATCH_JOIN_WINDOW_MS };
+  if (!isValidCode(d.code)) {
+    setNetStatus("The match came back with a bad code.", true);
+    $("matchAgainBtn").classList.remove("hidden");
+    return;
+  }
+  if (d.role === "host") startHosting(searchPlan);
+  else join(d.code);
+}
+
+// Nobody came: stop hosting and offer another search.
+function onHostWaitOver() {
+  if (!onlineMatch || role !== "host" || host?.links.size) return;
+  stopHosting();
+  closeAll();
+  setNetStatus("Nobody joined the match.", true);
+  $("matchAgainBtn").classList.remove("hidden");
+}
+
 /* ---- both ---- */
 
 function closeAll() {
   attemptNo++;
+  clearTimeout(hostWaitTimer);
+  clearTimeout(joinRetryTimer);
   fetchingRelay = false;
   clearTimeout(prefetchTimer);
   host?.close();
@@ -829,7 +1003,16 @@ export function initMultiplayer({ joinCode } = {}) {
   $("netRetryBtn").addEventListener("click", () => {
     if (role === "guest" || code) join(code);
   });
+  $("matchBtn").addEventListener("click", () => {
+    const next = game.hostPlan();
+    if (next) startSearch(next);
+  });
+  $("matchAgainBtn").addEventListener("click", () => {
+    const next = searchPlan;
+    if (next) startSearch(next);
+  });
   $("netCancelBtn").addEventListener("click", () => {
+    endOnline();
     if (role === "host") stopHosting();
     else leaveGuest();
     game.endGame();

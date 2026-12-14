@@ -337,7 +337,7 @@ export class Guest extends Connection {
     this.peer.on("error", (error) => {
       if (this.status === "connected" && BROKER_ERRORS.has(error?.type)) return;
       this.hangUp();
-      this.setStatus("error", { message: describePeerError(error) });
+      this.setStatus("error", { message: describePeerError(error), type: error?.type });
     });
   }
 

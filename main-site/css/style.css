@@ -512,6 +512,27 @@ body {
 .card .net-status { min-height: 1.5em; color: var(--ink); }
 .card .net-status.error { color: var(--error); }
 
+/* Online matches. */
+.match-box {
+  width: 100%;
+  max-width: 460px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding-top: 12px;
+}
+.match-found {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+.match-title { font-size: 1.3rem; color: var(--brand-ink); }
+.match-players { list-style: none; padding: 0; margin: 0; }
+.match-players li { padding: 2px 0; }
+.match-players .host-tag { color: var(--muted); font-size: 0.8rem; }
+
 /* The replay. */
 .replay {
   width: 100%;
