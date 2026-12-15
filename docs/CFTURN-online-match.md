@@ -30,7 +30,7 @@ This spec also covers what is built on top of matchmaking:
 | How are players paired? | **Skill first, then anyone.** Skill is a 0 to 1 percentile from the player's own ranked history in that game, worked out on the server. The window starts at ±0.1, widens to ±0.4 by 30 seconds, and after 30 seconds anyone matches. |
 | Whose settings apply? | **The longest-waiting player hosts, and their options apply.** The others see the host's options on the "Match found" screen. Settings never need to match. |
 | Does the host play? | **Yes, in every game.** In TV-style party games (MRT Route, MRT Trivia) the host can switch to "Just show the screen"; the default is Play. |
-| Are online matches ranked? | **Yes.** Each player's own result is verified and submitted under their own `client_key`, with a seat cap and a 10-minute join window. If the ranked start fails, the match is played and labelled **Unranked**. |
+| Are online matches ranked? | **Yes**, and they stay ranked after a reload. Each player's own result is verified and submitted under their own `client_key`, with a seat cap and a 10-minute join window. If the ranked start fails, the match is played and labelled **Unranked**. Two exceptions are always labelled Unranked: **Snake** (the host's device runs the shared world, so no score can be checked) and **Chess four-player** (empty seats go to the computer). |
 | What happens on a reload mid-match? | **Resume as a party.** The host reopens the same code as an ordinary party, and the guests rejoin it. |
 | Live chat? | **In every multiplayer mode,** in the lobby and during play. Free text up to 140 characters through the GFTV word filter, plus quick reactions. Peer to peer only, never stored on a server. |
 | Safety? | Mute (on this device), a chat on/off switch, a rate limit enforced by the host, and **the host can kick**. Kicks hold across reloads through a **hidden per-browser player id**. |
@@ -48,7 +48,7 @@ This spec also covers what is built on top of matchmaking:
 | Database | Shared table `uwugames_matchmaking` and its functions (one file in every repo), one `<prefix>_match_skill` function per app, and the app's ranked-match migration. |
 | New env vars | None. `api/match.js` uses the app's existing Supabase service-role settings. |
 | Vercel | One manual Firewall rule, for `/api/match`. |
-| Wire protocol | New message types (chat, kick, hello `pid`). `PROTOCOL_VERSION` is bumped, so old clients get the existing "please reload" message. |
+| Wire protocol | New message types (chat, kick, and the hidden player id in the hello). `PROTOCOL_VERSION` is bumped, so old clients get the existing "please reload" message. |
 
 ## Cost and limits, stated first
 
@@ -267,8 +267,9 @@ The pattern (first built for the 2048, Memory and Wordle ranked races):
 | 2048, Memory, Wordle | The ranked race, unchanged. |
 | MRT Guess | One server-tracked round per player per station, decided by a server-side seed in `mrtguessr_races`. The host keeps only the clock and standings and never sees an answer. 8 seats. |
 | MRT Trivia | Each player plays a run of their own with copies of the host's questions. A match answer more than 22 seconds after the question was served counts as a miss (the party clock is 20 seconds). |
+| Snake | **Unranked**, and labelled so on every match screen. Party games never go on the leaderboard, because the host's device runs the shared world. |
 | Colorsort | Every player gets the same server-dealt board for the host's **difficulty**, on one fixed shape with no level number. Match plays never use up or extend the solo level chain, and they go on their own "Online match" board per mode and difficulty. Solo Best, Total and Top level count solo plays only. |
-| Shooty | Each player has their own ticket, sharing a `race_id`. **The host binds seats:** each guest privately sends the host its ticket id, and the host's finish call carries a map of seat to ticket id. Guests are **scored from the host's record** at their bound seat, and a differing guest record is only flagged (`record_differs`). Before the host reports, a guest gets `host_pending`. Results go on a separate **Online** board. Manual parties are ranked too. |
+| Shooty | Each player has their own ticket, sharing a `race_id`. **The host binds seats:** each guest privately sends the host its ticket id, and the host's finish call carries a map of seat to ticket id. Guests are **scored from the host's record** at their bound seat, and a differing guest record is only flagged (`record_differs`). Before the host reports, a guest gets `host_pending`. If a guest's ticket reaches the host after the end report, the host sends the report once more with that seat added; a bound seat never changes. Results go on a separate **Online** board. Manual parties are ranked too. |
 | Others | Online matches use the game's existing ranked multiplayer path (for example versus matches in Tetris, races in Stack and Wordrain, network games in Chess). |
 
 ## Resume after a reload
@@ -283,8 +284,12 @@ The pattern (first built for the 2048, Memory and Wordle ranked races):
   on it is an ordinary party: no auto-start and no matchmaking.
 - **Guest after a reload.** It rejoins the same code with the same 2 s / 20 s
   retry. On failure it shows the normal error and clears the key.
-- **Ranked runs.** A rejoining guest gets its same run back where the server
-  supports it. Where it can't (MRT Trivia), the reopened party is unranked.
+- **Ranked matches stay ranked.** The host keeps its `race_id` and its own
+  run, and a rejoining guest gets its same run back under the same
+  `client_key`. A rejoin never makes a duplicate run or takes a second seat.
+  The host carries on with the question it was on (with the time it had
+  left) or the next one, and reads its score from the server. If the run has
+  expired, the match comes back as a lobby labelled Unranked.
 - **No new search.** A reload never starts a new matchmaking search.
 
 ## Live chat
@@ -357,17 +362,17 @@ match anywhere, "Scunthorpe" is still masked, the same as the GFTV filter.
 
 **The rules:**
 
-- **Join.** The guest sends `pid: getPlayerId()` when joining. Prefer the
-  hello message over the data channel. PeerJS connect metadata passes through
-  the PeerJS signalling server, so the id goes there only in apps that already
-  send stable per-browser ids in it (2048, Chess, Colorguess and the three MRT
-  games).
+- **Join.** The guest sends the id (`pid`, or `hid` where `pid` is already a
+  seat id) in its **hello over the data channel**, in every app. It is never
+  put in PeerJS connect metadata, which passes through the PeerJS signalling
+  server.
 - **Kick.** The host bans the guest's peer id, its pid and its client key (if
   the app uses one).
-- **Before a seat.** A banned guest is answered with `{kicked}` and closed
-  before it takes a seat or appears in any list. Where the host used to seat a
-  guest when its link opened, the link is now held as pending until its hello
-  passes the ban check, and dropped if no hello arrives within 10 seconds.
+- **Before a seat.** A new link is held as pending until its hello passes the
+  ban check (peer id, client key and hidden id). A banned guest is answered
+  with `{kicked}` and closed before it takes a seat, appears in any list or
+  displaces a seated guest. A link that sends no hello within 10 seconds is
+  dropped.
 - **Persistence.** Banned pids are kept in sessionStorage
   (`<prefix>.bannedPids`, a JSON array, at most 50), tied to the code they
   belong to. They are restored when the host re-hosts the **same** code (the
@@ -381,9 +386,9 @@ match anywhere, "Scunthorpe" is still masked, the same as the GFTV filter.
   ban. Such a client is still banned by peer id and client key.
 - In Snake's Slither, when the host hands the world to another player, the new
   host has no ban list.
-- In some strictly two-player hosts (Connect 4, RPS), a banned player
-  reconnecting can briefly displace the seated guest before being refused.
-  This existed before.
+- In the strictly two-player hosts of Connect 4 and RPS, a banned player
+  reconnecting can briefly displace the seated guest before its hello is
+  refused. This existed before.
 
 ## Rate limit
 
@@ -448,7 +453,7 @@ found", as host and guest. Peer-to-peer can't connect offline, so stop there.
 | App | Queue (`APP`) | Most players | Skill function | Ranked-match migration |
 | --- | --- | --- | --- | --- |
 | 2048 | `2048` | 4 | `uwu2048_match_skill` | `003_uwu2048_race.sql` |
-| Chess | `chess`, `chess-4p` | 2, or 4 | `uwuchess_match_skill` | existing network games (4-player unranked) |
+| Chess | `chess`, `chess-4p` | 2, or 4 | `uwuchess_match_skill` | existing network games (4-player unranked, labelled) |
 | Colorguess | `colorguess` | 8 | `colorguessr_match_skill` | existing ranked games |
 | Colorsort | `colorsort` | 4 | `uwusort_match_skill` | `004_uwusort_match_ranked.sql`, `005_uwusort_match_plays.sql` |
 | Connect 4 | `connect4` | 2 | `connect4_match_skill` | existing network games |
@@ -460,7 +465,7 @@ found", as host and guest. Peer-to-peer can't connect offline, so stop there.
 | Pokeguess | `pokeguess` | 8 | `pokeguess_match_skill` | existing ranked games |
 | RPS | `rps` | 2 | `rpsgame_match_skill` | existing ranked games |
 | Shooty | `shooty-<game>` | 10 (Bowling) | `uwushooty_match_skill` | `005_uwushooty_online_ranked.sql` |
-| Snake | `snake` | 4 | `uwusnek_match_skill` | plays as a Classic party |
+| Snake | `snake` | 4 | `uwusnek_match_skill` | none: unranked Classic party, labelled |
 | Stack | `stack` | 8 | `uwustack_match_skill` | existing races |
 | Sudoku | `sudoku` | 2 | `sudoku_match_skill` | existing races |
 | Tetris | `tetris` | 8 | `uwutetris_match_skill` | existing versus matches |
