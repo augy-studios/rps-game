@@ -135,6 +135,7 @@ node scripts/check-sw.mjs          # the worker only activates when asked
 node scripts/check-precache.mjs    # everything the app loads works offline
 node scripts/check-theme.mjs       # pre-paint script matches js/theme.js
 node scripts/test-rules.mjs        # rounds, best-of and round digits
+node scripts/test-seat.mjs         # who gets the one guest seat
 ```
 
 **If you change `js/rules.js`,** check it still agrees with

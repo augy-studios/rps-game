@@ -158,10 +158,17 @@ is still live. The UI should say what to do next, not describe the other device.
 
 - `new Peer(prefix + code, options)`. On `open`, status `waiting`. On
   `connection`, bind the link.
-- **Single-guest apps: a newcomer replaces the incumbent.** Remove the old link
-  from your records *before* closing it, so its close handler sees a link that is
-  no longer current and stays quiet. In PeerJS 1.5.x `DataConnection.close()`
-  emits `close` synchronously, so the order matters.
+- **Single-guest apps: the seat belongs to a player id, not to the newest
+  link.** Seat a link only after its `hello`, which carries the guest's stable
+  player id. A newcomer with the seated id replaces the old link (a reload or a
+  reconnect). Any other newcomer, or one with no id, gets `{ type: "full" }` and
+  a flushed close while the seat is held: while someone is connected, and for
+  the whole game once it has started, even if the guest's link is down. The
+  guest stops reconnecting on `full`. Before a game starts and with nobody
+  connected, first come first served. Remove the old link from your records
+  *before* closing it, so its close handler sees a link that is no longer
+  current and stays quiet. In PeerJS 1.5.x `DataConnection.close()` emits
+  `close` synchronously, so the order matters.
 - **Multi-guest apps: cap the number of seats.** Tell a guest over the cap that
   the session is full, then close their link. Guests get a fresh random peer id
   on every reconnect, so if a guest should keep their seat across a reload, have

@@ -93,9 +93,14 @@ const { Host, loadBannedPids, saveBannedPids, clearBannedPids, BANNED_PIDS_KEY, 
 const { validPlayerId } = await import("../main-site/js/player-id.js");
 const host = new Host({ maxGuests: 1 });
 await host.start("ABCDEF");
+// A link is seated by its hello, not by opening.
+const dial = (link, hello = { type: "hello", v: PROTOCOL_VERSION }) => {
+  fakePeer.handlers.connection(link);
+  link.handlers.open();
+  link.handlers.data(hello);
+};
 const link = new FakeLink("guest-1");
-fakePeer.handlers.connection(link);
-link.handlers.open();
+dial(link);
 assert.equal(host.links.size, 1);
 const left = [];
 host.addEventListener("leave", (e) => left.push(e.detail));
@@ -112,8 +117,7 @@ assert.equal(host.links.size, 0);
 assert.deepEqual(again.closed, { flush: true });
 // Someone else still gets in.
 const other = new FakeLink("guest-2");
-fakePeer.handlers.connection(other);
-other.handlers.open();
+dial(other);
 assert.equal(host.links.size, 1);
 
 /* the hidden player id */
@@ -166,8 +170,12 @@ assert.deepEqual(g2.closed, { flush: true });
 assert.equal(host2.links.size, 0, "banned pid takes no seat");
 connect(host2, "g-3", hello("aaaaaaaa-bbbb-cccc"));
 assert.equal(seen.length, 2, "another pid gets in");
-connect(host2, "g-4", { type: "hello", v: PROTOCOL_VERSION });
-assert.equal(seen.length, 3, "a hello without a pid is not refused");
+const g4 = connect(host2, "g-4", { type: "hello", v: PROTOCOL_VERSION });
+assert.equal(seen.length, 2, "a held seat is not given to a hello without a pid");
+assert.deepEqual(g4.sent, [{ type: "full" }]);
+host2.dropAll();
+connect(host2, "g-5", { type: "hello", v: PROTOCOL_VERSION });
+assert.equal(seen.length, 3, "a hello without a pid is not refused on an empty seat");
 // Reload of the host on the same code: the bans come back from the tab.
 const tab = fakeStorage();
 saveBannedPids(bans, tab);

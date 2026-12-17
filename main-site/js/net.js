@@ -20,6 +20,8 @@ export const CODE_LENGTH = 6;
 export const BANNED_PIDS_KEY = "rpsgame.bannedPids";
 export const BANNED_PIDS_MAX = 50;
 export const PROTOCOL_VERSION = 2;
+// A guest's link must say hello within this long, or it is dropped.
+export const HELLO_WAIT_MS = 10000;
 const CONNECT_TIMEOUT_MS = 15000;
 
 // Supplying `config` replaces PeerJS's default, which includes PeerJS's own
@@ -58,6 +60,39 @@ export function normaliseCode(input) {
 export function isValidCode(input) {
   const code = normaliseCode(input);
   return code.length === CODE_LENGTH && [...code].every((c) => CODE_ALPHABET.includes(c));
+}
+
+/* ---- seat ---- */
+
+// Who may take the one guest seat of a two-player host. The seat is held
+// while someone is connected, or for the whole game once it has started. A
+// held seat only goes to its own player id; no id never matches. Returns
+// "seat" or "full".
+export function seatVerdict({ seatPid = null, locked = false, connected = false, pid = null }) {
+  if (!locked && !connected) return "seat";
+  return pid && pid === seatPid ? "seat" : "full";
+}
+
+// The seat across a host reload (sessionStorage, same code, 15 minutes), so a
+// third device still gets "full" before the real guest says hello again.
+export const SEAT_KEY = "rpsgame.seat";
+export const SEAT_TTL_MS = 15 * 60 * 1000;
+
+export function packSeat(code, seatPid, locked, now = Date.now()) {
+  return seatPid && locked ? JSON.stringify({ code, pid: seatPid, at: now }) : null;
+}
+
+export function unpackSeat(raw, code, now = Date.now()) {
+  try {
+    const r = JSON.parse(raw ?? "null");
+    const pid = validPlayerId(r?.pid);
+    if (r && r.code === code && pid && Number.isFinite(r.at) && now - r.at < SEAT_TTL_MS && r.at - now < 60000) {
+      return { seatPid: pid, seatLocked: true };
+    }
+  } catch {
+    // Damaged: no seat held.
+  }
+  return null;
 }
 
 /* ---- relay ---- */
@@ -227,13 +262,18 @@ class Connection extends EventTarget {
 /* ---- host ---- */
 
 export class Host extends Connection {
-  constructor({ maxGuests = 1, bannedPids = new Set() } = {}) {
+  constructor({ maxGuests = 1, bannedPids = new Set(), seatPid = null, seatLocked = false } = {}) {
     super();
     this.maxGuests = maxGuests;
     this.bannedPids = bannedPids; // hidden player ids the host removed (js/player-id.js), kept across a reload
     this.pids = new Map(); // guest peer id -> its player id, from its hello. Never sent anywhere.
-    this.links = new Map(); // guest peer id -> open link
+    this.links = new Map(); // guest peer id -> seated link
     this.banned = new Set(); // peer ids the host removed, for this session
+    // Links that have opened and not yet said hello: link -> timer. Nothing
+    // is seated or displaced for one until its hello passes the seat check.
+    this.pending = new Map();
+    this.seatPid = seatPid; // single guest: the player id that holds the seat
+    this.seatLocked = seatLocked; // single guest: a game has started, so the seat is kept
   }
 
   async start(code) {
@@ -250,16 +290,6 @@ export class Host extends Connection {
         link.on("open", () => link.close({ flush: true }));
         return;
       }
-      if (this.maxGuests === 1) {
-        // The newcomer replaces the incumbent.
-        for (const old of [...this.links.values()]) this.drop(old);
-      } else if (this.links.size >= this.maxGuests) {
-        link.on("open", () => {
-          link.send({ type: "full" });
-          link.close({ flush: true });
-        });
-        return;
-      }
       this.bindLink(link);
     });
     this.peer.on("error", (error) => {
@@ -273,32 +303,63 @@ export class Host extends Connection {
     });
   }
 
+  // Open, but not seated: waits for the hello, and is dropped without one.
   onLinkOpen(link) {
+    const timer = setTimeout(() => {
+      this.pending.delete(link);
+      link.close();
+    }, HELLO_WAIT_MS);
+    this.pending.set(link, timer);
+  }
+
+  clearPending(link) {
+    clearTimeout(this.pending.get(link));
+    this.pending.delete(link);
+  }
+
+  // Keeps the seat for this player id once a game has started.
+  lockSeat() {
+    this.seatLocked = true;
+  }
+
+  // The first hello of a link decides whether it is seated. Later messages
+  // pass only from a seated link.
+  accept(link, message) {
+    if (this.pending.has(link)) return message.type === "hello" ? this.admit(link, message) : false;
+    return this.links.get(link.peer) === link;
+  }
+
+  admit(link, message) {
+    this.clearPending(link);
+    const pid = validPlayerId(message.pid);
+    const turnAway = (type) => {
+      try {
+        link.send({ type });
+      } catch {
+        // Already closing.
+      }
+      link.close({ flush: true });
+      return false;
+    };
+    if (pid && this.bannedPids.has(pid)) return turnAway("kicked");
+    if (this.maxGuests === 1) {
+      const connected = this.links.size > 0;
+      if (seatVerdict({ seatPid: this.seatPid, locked: this.seatLocked, connected, pid }) === "full") return turnAway("full");
+      // The same player coming back: its old link is dead or dying.
+      for (const old of [...this.links.values()]) this.drop(old);
+      this.seatPid = pid;
+    } else if (this.links.size >= this.maxGuests) {
+      return turnAway("full");
+    }
+    if (pid) this.pids.set(link.peer, pid);
     this.links.set(link.peer, link);
     this.dispatchEvent(new CustomEvent("join", { detail: { id: link.peer, metadata: link.metadata } }));
     this.refreshStatus();
-  }
-
-  // A hello from a banned player id gets "kicked" and its link closed before
-  // the game sees it, so it never takes a seat.
-  accept(link, message) {
-    if (message.type !== "hello") return true;
-    const pid = validPlayerId(message.pid);
-    if (pid) this.pids.set(link.peer, pid);
-    if (!pid || !this.bannedPids.has(pid)) return true;
-    try {
-      link.send({ type: "kicked" });
-    } catch {
-      // Already closing.
-    }
-    this.links.delete(link.peer);
-    this.pids.delete(link.peer);
-    link.close({ flush: true });
-    this.refreshStatus();
-    return false;
+    return true;
   }
 
   onLinkClosed(link) {
+    this.clearPending(link);
     // Links this end dropped, and links that never opened, are not in the map.
     if (this.links.get(link.peer) !== link) return;
     this.links.delete(link.peer);
@@ -324,6 +385,10 @@ export class Host extends Connection {
     this.banned.add(id);
     const pid = this.pids.get(id);
     if (pid && this.bannedPids.size < BANNED_PIDS_MAX) this.bannedPids.add(pid);
+    if (pid && pid === this.seatPid) {
+      this.seatPid = null;
+      this.seatLocked = false;
+    }
     if (!link) return false;
     try {
       link.send({ type: "kicked" });
@@ -354,7 +419,25 @@ export class Host extends Connection {
     }
   }
 
+  // Tells every guest why this host is going, then closes with a flush so the
+  // message arrives. `host-reload` for a page unloading, `bye` for leaving.
+  farewell(message) {
+    for (const link of [...this.links.values()]) {
+      try {
+        link.send(message);
+      } catch {
+        // Already closing.
+      }
+      this.links.delete(link.peer);
+      link.close({ flush: true });
+    }
+  }
+
   close() {
+    for (const link of [...this.pending.keys()]) {
+      this.clearPending(link);
+      link.close();
+    }
     for (const link of [...this.links.values()]) this.drop(link);
     this.destroyPeer();
     this.setStatus("idle");

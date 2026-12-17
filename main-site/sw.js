@@ -36,7 +36,7 @@
 //    or throw is a wrong answer, not a stale one, and /api/turn hands out
 //    short-lived credentials (docs/CFTURN-p2p-spec.md).
 
-const VERSION = "rpsgame-v8";
+const VERSION = "rpsgame-v9";
 
 const SHELL = `rpsgame-shell-${VERSION}`;
 
